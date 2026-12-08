@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -21,10 +22,60 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+import requests as _requests_mod
+
 from ..config import CACHE_DIR, get_settings
 from ..logging_conf import get_logger
 
 log = get_logger("llm.client")
+
+# ---------------------------------------------------------------------------
+# LLM Gateway provider — routes through the user's own gateway instead of
+# calling Gemini / Groq directly. Set LLM_GATEWAY_URL to enable.
+# ---------------------------------------------------------------------------
+_GATEWAY_URL = os.getenv("LLM_GATEWAY_URL", "").strip()
+
+
+class LLMGatewayProvider:
+    """Send completions through the LLM Gateway (gateway/app.py /v1/complete).
+
+    When ``LLM_GATEWAY_URL`` is set, this provider is tried first so that all
+    traffic flows through one gateway — reuse across the portfolio, central
+    usage tracking, and no duplicate Gemini/Groq failover code.
+    """
+
+    def __init__(self, base_url: str) -> None:
+        self.url = base_url.rstrip("/") + "/v1/complete"
+        self.gateway_key = os.getenv("LLM_GATEWAY_KEY", "").strip()
+
+    @property
+    def available(self) -> bool:
+        return bool(_GATEWAY_URL)
+
+    def complete(
+        self,
+        prompt: str,
+        system: str = "",
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+    ) -> str | None:
+        payload = {
+            "prompt": (system + "\n\n" + prompt) if system else prompt,
+            "team": "ctgterminal",
+            "user": "agent",
+            "optimize": False,
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.gateway_key:
+            headers["X-Gateway-Key"] = self.gateway_key
+        try:
+            resp = _requests_mod.post(self.url, json=payload, headers=headers, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            return (data.get("response") or "").strip() or None
+        except Exception as exc:
+            log.warning("LLM Gateway call failed: %s", exc)
+            return None
 
 
 class _RateLimiter:
@@ -63,6 +114,9 @@ class LLMClient:
         self.gemini_model = s.get("llm", "default_model_gemini", default="gemini-2.0-flash")
         self.groq_model = s.get("llm", "default_model_groq", default="llama-3.3-70b-versatile")
 
+        # LLM Gateway (highest priority when configured)
+        self._gateway = LLMGatewayProvider(_GATEWAY_URL) if _GATEWAY_URL else None
+
         # provider order
         primary = s.llm_primary
         order = ["gemini", "groq"] if primary == "gemini" else ["groq", "gemini"]
@@ -71,6 +125,8 @@ class LLMClient:
     @property
     def available(self) -> bool:
         """True only if at least one provider is configured AND not cooling down."""
+        if self._gateway and self._gateway.available:
+            return True
         return any(not self._in_cooldown(p) for p in self.providers)
 
     # -- provider lazy init -----------------------------------------
@@ -137,6 +193,19 @@ class LLMClient:
     ) -> str | None:
         if not self.available:
             return None
+
+        # Try the LLM Gateway first when configured
+        if self._gateway and self._gateway.available:
+            ckey = self._cache_key("gateway", prompt, system)
+            if use_cache:
+                cached = self._cache_get(ckey)
+                if cached is not None:
+                    return cached
+            text = self._gateway.complete(prompt, system, temperature, max_tokens)
+            if text:
+                self._cache_put(ckey, text)
+                return text
+            log.info("LLM Gateway returned nothing; falling back to direct providers")
 
         for provider in self.providers:
             if self._in_cooldown(provider):
